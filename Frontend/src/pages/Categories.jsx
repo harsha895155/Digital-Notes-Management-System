@@ -6,6 +6,13 @@ import Layout from "../components/Layout";
 import AttachmentPreview from "../components/AttachmentPreview";
 import { formatFileSize, getFileInfo, downloadAttachment } from "../utils/fileUtils";
 import { getOfflineStore, saveOfflineStore, queueOfflineMutation } from "../utils/offlineSync";
+import {
+  normalizeEntityName,
+  isReservedCategoryName,
+  isReservedFolderName,
+  isDuplicateCategoryName,
+  isDuplicateFolderName,
+} from "../utils/nameValidation";
 
 export default function Categories() {
   const navigate = useNavigate();
@@ -34,6 +41,7 @@ export default function Categories() {
   const [expandedCategories, setExpandedCategories] = useState({});
   const [activeFolderInputCatId, setActiveFolderInputCatId] = useState(null);
   const [newFolderName, setNewFolderName] = useState("");
+  const [creatingFolder, setCreatingFolder] = useState(false);
 
   // Quick Inline Add Category state
   const [quickCatName, setQuickCatName] = useState("");
@@ -190,13 +198,27 @@ export default function Categories() {
 
   // Create Subfolder in Category
   const handleCreateFolder = async (categoryId, folderName) => {
-    const trimmed = (folderName || "").trim();
+    if (creatingFolder) return;
+    const trimmed = normalizeEntityName(folderName || "");
     if (!trimmed) {
       toast.warning("Please enter a folder name.", "Missing Folder Name");
       return;
     }
+    if (trimmed.length > 50) {
+      toast.warning("Folder name cannot exceed 50 characters.", "Too Long");
+      return;
+    }
+    if (isReservedFolderName(trimmed)) {
+      toast.warning(`Folder name "${trimmed}" is reserved.`, "Reserved Name");
+      return;
+    }
+    if (isDuplicateFolderName(categories, categoryId, trimmed)) {
+      toast.error(`Folder "${trimmed}" already exists in this category.`, "Duplicate Folder");
+      return;
+    }
 
     try {
+      setCreatingFolder(true);
       await api.post(`/api/categories/${categoryId}/folders`, { name: trimmed });
 
       const res = await api.get(`/api/categories/${user.email}`);
@@ -209,6 +231,8 @@ export default function Categories() {
       toast.success(`Folder "${trimmed}" created successfully.`, "Folder Created");
     } catch (err) {
       toast.error(err.response?.data?.message || "Failed to create folder.", "Error");
+    } finally {
+      setCreatingFolder(false);
     }
   };
 
@@ -248,7 +272,8 @@ export default function Categories() {
 
   // Create Category (from Modal or Quick Add)
   const handleCreateCategory = async (nameToCreate) => {
-    const trimmed = (nameToCreate || newCategoryName || quickCatName).trim();
+    if (creating) return;
+    const trimmed = normalizeEntityName(nameToCreate || newCategoryName || quickCatName);
 
     if (!trimmed) {
       toast.warning("Please enter a category name.", "Required Field");
@@ -260,10 +285,12 @@ export default function Categories() {
       return;
     }
 
-    const isDuplicate = categories.some(
-      (c) => c.name.toLowerCase() === trimmed.toLowerCase()
-    );
-    if (isDuplicate) {
+    if (isReservedCategoryName(trimmed)) {
+      toast.warning(`Category name "${trimmed}" is reserved.`, "Reserved Name");
+      return;
+    }
+
+    if (isDuplicateCategoryName(categories, trimmed)) {
       toast.error(`A category named "${trimmed}" already exists.`, "Duplicate Category");
       return;
     }
@@ -322,8 +349,8 @@ export default function Categories() {
   // Save Category Edit
   const handleSaveEdit = async (e) => {
     e?.preventDefault();
-    if (!editingCategory) return;
-    const trimmed = editCategoryName.trim();
+    if (!editingCategory || savingEdit) return;
+    const trimmed = normalizeEntityName(editCategoryName);
 
     if (!trimmed) {
       toast.warning("Category name cannot be empty.", "Required Field");
@@ -335,10 +362,12 @@ export default function Categories() {
       return;
     }
 
-    const isDuplicate = categories.some(
-      (c) => c._id !== editingCategory._id && c.name.toLowerCase() === trimmed.toLowerCase()
-    );
-    if (isDuplicate) {
+    if (isReservedCategoryName(trimmed)) {
+      toast.warning(`Category name "${trimmed}" is reserved.`, "Reserved Name");
+      return;
+    }
+
+    if (isDuplicateCategoryName(categories, trimmed, editingCategory._id)) {
       toast.error(`A category named "${trimmed}" already exists.`, "Duplicate Category");
       return;
     }
@@ -625,9 +654,10 @@ export default function Categories() {
                           />
                           <button
                             className="btn btn-success btn-sm"
+                            disabled={creatingFolder}
                             onClick={() => handleCreateFolder(cat._id, newFolderName)}
                           >
-                            Add
+                            {creatingFolder ? "..." : "Add"}
                           </button>
                           <button
                             className="btn btn-outline-secondary btn-sm"

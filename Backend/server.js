@@ -940,6 +940,25 @@ app.delete("/api/shares/:id/:email", authMiddleware, validateIdParam("id"), hand
 
 // ==================== CATEGORIES CRUD (Phases 1, 2) ====================
 
+const normalizeCategoryOrFolderName = (value) =>
+  String(value || "").trim().replace(/\s+/g, " ");
+const normalizeNameKey = (value) => normalizeCategoryOrFolderName(value).toLowerCase();
+const RESERVED_CATEGORY_KEYS = new Set(["all notes", "__general__"]);
+const RESERVED_FOLDER_KEYS = new Set(["__general__"]);
+
+const userCategoryLocks = new Map();
+const withUserCategoryLock = (userEmail, fn) => {
+  const key = String(userEmail || "").toLowerCase();
+  const prev = userCategoryLocks.get(key) || Promise.resolve();
+  const next = prev.then(fn, fn);
+  userCategoryLocks.set(key, next);
+  return next.finally(() => {
+    if (userCategoryLocks.get(key) === next) {
+      userCategoryLocks.delete(key);
+    }
+  });
+};
+
 app.get("/api/categories", authMiddleware, async (req, res) => {
   try {
     const categories = await Category.find({ userEmail: req.user.email }).lean();
@@ -960,27 +979,38 @@ app.get("/api/categories/:email", authMiddleware, verifyEmailOwnership, async (r
 
 app.post("/api/categories", authMiddleware, async (req, res) => {
   try {
-    const { name } = req.body;
-    if (!name || !name.trim()) {
+    const cleaned = normalizeCategoryOrFolderName(req.body.name);
+    if (!cleaned) {
       return res.status(400).json({ message: "Category name is required" });
     }
-
-    const trimmed = name.trim();
-    const exists = await Category.findOne({
-      userEmail: req.user.email,
-      name: { $regex: new RegExp(`^${trimmed.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}$`, "i") },
-    });
-
-    if (exists) {
-      return res.status(400).json({ message: `A category named "${trimmed}" already exists.` });
+    if (cleaned.length > 50) {
+      return res.status(400).json({ message: "Category name cannot exceed 50 characters" });
     }
 
-    const category = await Category.create({
-      name: trimmed,
-      userEmail: req.user.email, // Derived securely from JWT
+    const cleanedKey = normalizeNameKey(cleaned);
+    if (RESERVED_CATEGORY_KEYS.has(cleanedKey)) {
+      return res.status(400).json({ message: `Category name "${cleaned}" is reserved.` });
+    }
+
+    const result = await withUserCategoryLock(req.user.email, async () => {
+      const existingCats = await Category.find({ userEmail: req.user.email }).select("name").lean();
+      const exists = existingCats.some((c) => normalizeNameKey(c.name) === cleanedKey);
+      if (exists) {
+        return { duplicate: true };
+      }
+
+      const category = await Category.create({
+        name: cleaned,
+        userEmail: req.user.email, // Derived securely from JWT
+      });
+      return { category };
     });
 
-    res.status(201).json(category);
+    if (result.duplicate) {
+      return res.status(400).json({ message: `A category named "${cleaned}" already exists.` });
+    }
+
+    res.status(201).json(result.category);
   } catch (error) {
     res.status(500).json({ message: "Failed to create category", error: error.message });
   }
@@ -988,46 +1018,58 @@ app.post("/api/categories", authMiddleware, async (req, res) => {
 
 app.put("/api/categories/:id", authMiddleware, validateIdParam("id"), async (req, res) => {
   try {
-    const { name } = req.body;
-    if (!name || !name.trim()) {
+    const newName = normalizeCategoryOrFolderName(req.body.name);
+    if (!newName) {
       return res.status(400).json({ message: "Category name is required" });
     }
-
-    const category = await Category.findById(req.params.id);
-    if (!category) {
-      return res.status(404).json({ message: "Category not found" });
+    if (newName.length > 50) {
+      return res.status(400).json({ message: "Category name cannot exceed 50 characters" });
     }
 
-    if (category.userEmail !== req.user.email) {
-      return res.status(403).json({ message: "Forbidden: You do not own this category." });
+    const newKey = normalizeNameKey(newName);
+    if (RESERVED_CATEGORY_KEYS.has(newKey)) {
+      return res.status(400).json({ message: `Category name "${newName}" is reserved.` });
     }
 
-    const oldName = category.name;
-    const newName = name.trim();
-
-    if (oldName.toLowerCase() !== newName.toLowerCase()) {
-      const exists = await Category.findOne({
-        userEmail: req.user.email,
-        name: { $regex: new RegExp(`^${newName.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}$`, "i") },
-        _id: { $ne: category._id },
-      });
-      if (exists) {
-        return res.status(400).json({ message: `A category named "${newName}" already exists.` });
+    const result = await withUserCategoryLock(req.user.email, async () => {
+      const category = await Category.findById(req.params.id);
+      if (!category) return { status: 404, message: "Category not found" };
+      if (category.userEmail !== req.user.email) {
+        return { status: 403, message: "Forbidden: You do not own this category." };
       }
+
+      const existingOthers = await Category.find({
+        userEmail: req.user.email,
+        _id: { $ne: category._id },
+      })
+        .select("name")
+        .lean();
+
+      const exists = existingOthers.some((c) => normalizeNameKey(c.name) === newKey);
+      if (exists) {
+        return { status: 400, message: `A category named "${newName}" already exists.` };
+      }
+
+      const oldName = category.name;
+      category.name = newName;
+      await category.save();
+
+      // Cascade update to notes
+      if (oldName !== newName) {
+        await Note.updateMany(
+          { category: oldName, userEmail: req.user.email },
+          { $set: { category: newName } }
+        );
+      }
+
+      return { status: 200, category };
+    });
+
+    if (result.status !== 200) {
+      return res.status(result.status).json({ message: result.message });
     }
 
-    category.name = newName;
-    await category.save();
-
-    // Cascade update to notes
-    if (oldName !== newName) {
-      await Note.updateMany(
-        { category: oldName, userEmail: req.user.email },
-        { $set: { category: newName } }
-      );
-    }
-
-    res.status(200).json({ message: "Category updated successfully", category });
+    res.status(200).json({ message: "Category updated successfully", category: result.category });
   } catch (error) {
     res.status(500).json({ message: "Failed to update category", error: error.message });
   }
@@ -1035,25 +1077,42 @@ app.put("/api/categories/:id", authMiddleware, validateIdParam("id"), async (req
 
 app.post("/api/categories/:id/folders", authMiddleware, validateIdParam("id"), async (req, res) => {
   try {
-    const { name } = req.body;
-    if (!name || !name.trim()) {
+    const trimmed = normalizeCategoryOrFolderName(req.body.name);
+    if (!trimmed) {
       return res.status(400).json({ message: "Folder name is required" });
     }
-
-    const category = await Category.findById(req.params.id);
-    if (!category) return res.status(404).json({ message: "Category not found" });
-    if (category.userEmail !== req.user.email) return res.status(403).json({ message: "Forbidden" });
-
-    const trimmed = name.trim();
-    const exists = (category.folders || []).some((f) => f.name.toLowerCase() === trimmed.toLowerCase());
-    if (exists) {
-      return res.status(400).json({ message: `Folder "${trimmed}" already exists in this category` });
+    if (trimmed.length > 50) {
+      return res.status(400).json({ message: "Folder name cannot exceed 50 characters" });
     }
 
-    category.folders.push({ name: trimmed });
-    await category.save();
+    const folderKey = normalizeNameKey(trimmed);
+    if (RESERVED_FOLDER_KEYS.has(folderKey)) {
+      return res.status(400).json({ message: `Folder name "${trimmed}" is reserved.` });
+    }
 
-    res.status(201).json(category);
+    const result = await withUserCategoryLock(req.user.email, async () => {
+      const category = await Category.findById(req.params.id);
+      if (!category) return { status: 404, message: "Category not found" };
+      if (category.userEmail !== req.user.email) return { status: 403, message: "Forbidden" };
+
+      const exists = (category.folders || []).some((f) => normalizeNameKey(f.name) === folderKey);
+      if (exists) {
+        return {
+          status: 400,
+          message: `Folder "${trimmed}" already exists in "${category.name}".`,
+        };
+      }
+
+      category.folders.push({ name: trimmed });
+      await category.save();
+      return { status: 201, category };
+    });
+
+    if (result.status !== 201) {
+      return res.status(result.status).json({ message: result.message });
+    }
+
+    res.status(201).json(result.category);
   } catch (error) {
     res.status(500).json({ message: "Failed to create folder", error: error.message });
   }

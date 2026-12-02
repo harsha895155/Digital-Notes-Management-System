@@ -13,6 +13,13 @@ import AISummaryModal from "../components/AISummaryModal";
 import ShareNoteModal from "../components/ShareNoteModal";
 import SearchModal from "../components/SearchModal";
 import { saveOfflineStore, getOfflineStore, queueOfflineMutation } from "../utils/offlineSync";
+import {
+  normalizeEntityName,
+  isReservedCategoryName,
+  isReservedFolderName,
+  isDuplicateCategoryName,
+  isDuplicateFolderName,
+} from "../utils/nameValidation";
 
 function MyNotes({ fetchTotalNotes, fetchUpcomingNotes }) {
   const location = useLocation();
@@ -27,6 +34,8 @@ function MyNotes({ fetchTotalNotes, fetchUpcomingNotes }) {
   const [categories, setCategories] = useState([]);
   const [category, setCategory] = useState("");
   const [newCategory, setNewCategory] = useState("");
+  const [creatingCategory, setCreatingCategory] = useState(false);
+  const [creatingFolder, setCreatingFolder] = useState(false);
 
   const [selectedCategory, setSelectedCategory] = useState(() => {
     return searchParams.get("category") || location.state?.category || "All Notes";
@@ -157,18 +166,33 @@ function MyNotes({ fetchTotalNotes, fetchUpcomingNotes }) {
   }, [location.search, location.state, searchParams]);
 
   const handleCreateCategory = async () => {
-    if (!newCategory.trim()) {
+    if (creatingCategory) return;
+    const trimmed = normalizeEntityName(newCategory);
+    if (!trimmed) {
       toast.warning("Please enter a category name first.", "Missing Category Name");
+      return;
+    }
+    if (trimmed.length > 50) {
+      toast.warning("Category name cannot exceed 50 characters.", "Too Long");
+      return;
+    }
+    if (isReservedCategoryName(trimmed)) {
+      toast.warning(`Category name "${trimmed}" is reserved.`, "Reserved Name");
+      return;
+    }
+    if (isDuplicateCategoryName(categories, trimmed)) {
+      toast.error(`A category named "${trimmed}" already exists.`, "Duplicate Category");
       return;
     }
 
     try {
+      setCreatingCategory(true);
       const user = JSON.parse(localStorage.getItem("user"));
 
       await axios.post(
         `${API_BASE_URL}/api/categories`,
         {
-          name: newCategory,
+          name: trimmed,
           userEmail: user.email,
         },
         { headers: getAuthHeaders() }
@@ -177,20 +201,36 @@ function MyNotes({ fetchTotalNotes, fetchUpcomingNotes }) {
       setNewCategory("");
       await fetchCategories();
 
-      toast.success("Category created successfully", "Category Added");
+      toast.success(`Category "${trimmed}" created successfully`, "Category Added");
     } catch (error) {
-      toast.error("Failed to create category", "Error");
+      toast.error(error.response?.data?.message || "Failed to create category", "Error");
+    } finally {
+      setCreatingCategory(false);
     }
   };
 
   const handleCreateFolder = async (categoryId, folderName, isFromNoteForm = false) => {
-    const trimmed = (folderName || "").trim();
+    if (creatingFolder) return false;
+    const trimmed = normalizeEntityName(folderName || "");
     if (!trimmed) {
       toast.warning("Please enter a folder name.", "Missing Folder Name");
-      return;
+      return false;
+    }
+    if (trimmed.length > 50) {
+      toast.warning("Folder name cannot exceed 50 characters.", "Too Long");
+      return false;
+    }
+    if (isReservedFolderName(trimmed)) {
+      toast.warning(`Folder name "${trimmed}" is reserved.`, "Reserved Name");
+      return false;
+    }
+    if (isDuplicateFolderName(categories, categoryId, trimmed)) {
+      toast.error(`Folder "${trimmed}" already exists in this category.`, "Duplicate Folder");
+      return false;
     }
 
     try {
+      setCreatingFolder(true);
       await axios.post(
         `${API_BASE_URL}/api/categories/${categoryId}/folders`,
         { name: trimmed },
@@ -210,9 +250,13 @@ function MyNotes({ fetchTotalNotes, fetchUpcomingNotes }) {
       }
 
       toast.success(`Folder "${trimmed}" created successfully`, "Folder Created");
+      return true;
     } catch (error) {
       const msg = error.response?.data?.message || "Failed to create folder";
       toast.error(msg, "Error");
+      return false;
+    } finally {
+      setCreatingFolder(false);
     }
   };
 
@@ -586,8 +630,13 @@ function MyNotes({ fetchTotalNotes, fetchUpcomingNotes }) {
                   }
                 }}
               />
-              <button className="btn btn-success" onClick={handleCreateCategory} style={{ whiteSpace: "nowrap" }}>
-                Create Category
+              <button
+                className="btn btn-success"
+                onClick={handleCreateCategory}
+                disabled={creatingCategory}
+                style={{ whiteSpace: "nowrap" }}
+              >
+                {creatingCategory ? "Creating..." : "Create Category"}
               </button>
             </div>
           ) : (
@@ -613,12 +662,12 @@ function MyNotes({ fetchTotalNotes, fetchUpcomingNotes }) {
                   placeholder="Enter Folder Name (e.g. Sprint 1, Invoices, Week 4)..."
                   value={topFolderName}
                   onChange={(e) => setTopFolderName(e.target.value)}
-                  onKeyDown={(e) => {
+                  onKeyDown={async (e) => {
                     if (e.key === "Enter") {
                       e.preventDefault();
                       if (catForNewFolder && topFolderName.trim()) {
-                        handleCreateFolder(catForNewFolder, topFolderName);
-                        setTopFolderName("");
+                        const created = await handleCreateFolder(catForNewFolder, topFolderName);
+                        if (created) setTopFolderName("");
                       }
                     }
                   }}
@@ -628,7 +677,8 @@ function MyNotes({ fetchTotalNotes, fetchUpcomingNotes }) {
                 <button
                   type="button"
                   className="btn btn-success w-100"
-                  onClick={() => {
+                  disabled={creatingFolder}
+                  onClick={async () => {
                     if (!catForNewFolder) {
                       toast.warning("Please select a category first.", "Missing Category");
                       return;
@@ -637,11 +687,11 @@ function MyNotes({ fetchTotalNotes, fetchUpcomingNotes }) {
                       toast.warning("Please enter a folder name.", "Missing Folder Name");
                       return;
                     }
-                    handleCreateFolder(catForNewFolder, topFolderName);
-                    setTopFolderName("");
+                    const created = await handleCreateFolder(catForNewFolder, topFolderName);
+                    if (created) setTopFolderName("");
                   }}
                 >
-                  Create Folder
+                  {creatingFolder ? "Creating..." : "Create Folder"}
                 </button>
               </div>
             </div>
@@ -730,13 +780,14 @@ function MyNotes({ fetchTotalNotes, fetchUpcomingNotes }) {
                     <button
                       type="button"
                       className="btn text-white"
+                      disabled={creatingFolder}
                       style={{ backgroundColor: "#8b5e3c", whiteSpace: "nowrap" }}
                       onClick={() => {
                         const catObj = categories.find((c) => c.name === category);
                         if (catObj) handleCreateFolder(catObj._id, formFolderName, true);
                       }}
                     >
-                      Add
+                      {creatingFolder ? "Adding..." : "Add"}
                     </button>
                   </div>
                 ) : (
@@ -1037,9 +1088,10 @@ function MyNotes({ fetchTotalNotes, fetchUpcomingNotes }) {
                         />
                         <button
                           className="btn btn-success btn-sm"
+                          disabled={creatingFolder}
                           onClick={() => handleCreateFolder(cat._id, newFolderName)}
                         >
-                          Add
+                          {creatingFolder ? "..." : "Add"}
                         </button>
                         <button
                           className="btn btn-outline-secondary btn-sm"
