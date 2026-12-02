@@ -40,9 +40,29 @@ const getSmtpConfig = () => {
 };
 
 /**
+ * Resolve Gmail REST API (OAuth2) settings from environment variables
+ */
+const getGmailOAuthConfig = () => {
+  const clientId = (process.env.GMAIL_CLIENT_ID || "").trim();
+  const clientSecret = (process.env.GMAIL_CLIENT_SECRET || "").trim();
+  const refreshToken = (process.env.GMAIL_REFRESH_TOKEN || "").trim();
+  const sender = (process.env.EMAIL_USER || process.env.GMAIL_USER || "minddesk43@gmail.com").trim();
+  return {
+    clientId,
+    clientSecret,
+    refreshToken,
+    sender,
+    configured: Boolean(clientId && clientSecret && refreshToken),
+  };
+};
+
+/**
  * Check whether at least one real email delivery provider is configured
  */
 const isEmailConfigured = () => {
+  if (getGmailOAuthConfig().configured) {
+    return true;
+  }
   if ((process.env.GMAIL_WEBHOOK_URL || "").trim()) {
     return true;
   }
@@ -159,6 +179,75 @@ const buildResetEmailContent = (resetUrl) => {
 };
 
 /**
+ * Send via official Gmail REST API (OAuth2 over HTTPS port 443)
+ */
+const sendViaGmailOAuth = async (oauth, { email, subject, text, html }) => {
+  const tokenParams = new URLSearchParams({
+    client_id: oauth.clientId,
+    client_secret: oauth.clientSecret,
+    refresh_token: oauth.refreshToken,
+    grant_type: "refresh_token",
+  });
+
+  const tokenResp = await fetch("https://oauth2.googleapis.com/token", {
+    method: "POST",
+    headers: { "Content-Type": "application/x-www-form-urlencoded" },
+    body: tokenParams.toString(),
+  });
+  const tokenText = await tokenResp.text();
+  if (!tokenResp.ok) {
+    throw new Error(`Google OAuth token error (${tokenResp.status}): ${tokenText}`);
+  }
+  const { access_token: accessToken } = JSON.parse(tokenText);
+  if (!accessToken) {
+    throw new Error("Google OAuth response did not include access_token");
+  }
+
+  const boundary = `minddesk_${crypto.randomBytes(12).toString("hex")}`;
+  const rawMime = [
+    `From: "MindDesk Security" <${oauth.sender}>`,
+    `To: ${email}`,
+    `Subject: ${subject}`,
+    "MIME-Version: 1.0",
+    `Content-Type: multipart/alternative; boundary="${boundary}"`,
+    "",
+    `--${boundary}`,
+    'Content-Type: text/plain; charset="UTF-8"',
+    "Content-Transfer-Encoding: 7bit",
+    "",
+    text,
+    "",
+    `--${boundary}`,
+    'Content-Type: text/html; charset="UTF-8"',
+    "Content-Transfer-Encoding: 7bit",
+    "",
+    html,
+    "",
+    `--${boundary}--`,
+  ].join("\r\n");
+
+  const encodedMessage = Buffer.from(rawMime, "utf8")
+    .toString("base64")
+    .replace(/\+/g, "-")
+    .replace(/\//g, "_")
+    .replace(/=+$/, "");
+
+  const sendResp = await fetch("https://gmail.googleapis.com/gmail/v1/users/me/messages/send", {
+    method: "POST",
+    headers: {
+      Authorization: `Bearer ${accessToken}`,
+      "Content-Type": "application/json",
+    },
+    body: JSON.stringify({ raw: encodedMessage }),
+  });
+
+  if (!sendResp.ok) {
+    const errText = await sendResp.text();
+    throw new Error(`Gmail API send error (${sendResp.status}): ${errText}`);
+  }
+};
+
+/**
  * Send via Google Apps Script HTTPS Web App (runs natively under minddesk43@gmail.com over port 443)
  */
 const sendViaGmailWebhook = async (webhookUrl, { email, subject, text, html }) => {
@@ -259,7 +348,19 @@ const sendPasswordResetEmail = async ({ email, rawToken, req }) => {
 
   let lastError = null;
 
-  // 1. Google Apps Script Gmail Webhook (works on Render free tier without SMTP ports)
+  // 1. Official Gmail REST API (OAuth2 over HTTPS port 443, sends directly from minddesk43@gmail.com)
+  const gmailOAuth = getGmailOAuthConfig();
+  if (gmailOAuth.configured) {
+    try {
+      await sendViaGmailOAuth(gmailOAuth, { email, subject, text, html });
+      return { success: true, method: "gmail_oauth", resetUrl };
+    } catch (err) {
+      lastError = err.message;
+      console.error("[MindDesk Email] Gmail OAuth API failed:", err.message);
+    }
+  }
+
+  // 2. Google Apps Script Gmail Webhook (works on Render free tier without SMTP ports)
   const gmailWebhookUrl = (process.env.GMAIL_WEBHOOK_URL || "").trim();
   if (gmailWebhookUrl) {
     try {
@@ -271,7 +372,7 @@ const sendPasswordResetEmail = async ({ email, rawToken, req }) => {
     }
   }
 
-  // 2. Nodemailer SMTP
+  // 3. Nodemailer SMTP
   const smtp = getSmtpConfig();
   if (smtp.host && smtp.user && smtp.hasValidPass) {
     try {
