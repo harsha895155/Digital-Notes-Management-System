@@ -3,6 +3,12 @@ const PasswordResetToken = require("../models/PasswordResetToken");
 
 const RESET_TOKEN_EXPIRY_MINUTES = 60; // 1 hour
 
+const PLACEHOLDER_PASSWORDS = new Set([
+  "your_app_specific_email_password",
+  "your_16_char_gmail_app_password",
+  "your_16_char_app_password",
+]);
+
 /**
  * Hash raw token using SHA-256
  */
@@ -23,20 +29,31 @@ const getSmtpConfig = () => {
   ).trim();
   const port = parseInt(process.env.EMAIL_PORT || process.env.SMTP_PORT || "587", 10) || 587;
   const secure = process.env.EMAIL_SECURE === "true" || port === 465;
-  const from = (process.env.EMAIL_FROM || user).trim();
 
-  return { host, port, secure, user, pass, from };
+  const rawFrom = (process.env.EMAIL_FROM || "").trim();
+  const isResendSandboxFrom = rawFrom.toLowerCase().includes("onboarding@resend.dev");
+  const from = (!rawFrom || isResendSandboxFrom) ? user : rawFrom;
+
+  const hasValidPass = Boolean(pass) && !PLACEHOLDER_PASSWORDS.has(pass);
+
+  return { host, port, secure, user, pass, from, hasValidPass };
 };
 
 /**
  * Check whether at least one real email delivery provider is configured
  */
 const isEmailConfigured = () => {
+  const smtp = getSmtpConfig();
+  if (smtp.host && smtp.user && smtp.hasValidPass) {
+    return true;
+  }
+  if ((process.env.BREVO_API_KEY || "").trim()) {
+    return true;
+  }
   if ((process.env.RESEND_API_KEY || "").trim()) {
     return true;
   }
-  const smtp = getSmtpConfig();
-  return Boolean(smtp.host && smtp.user && smtp.pass);
+  return false;
 };
 
 /**
@@ -142,7 +159,49 @@ const buildResetEmailContent = (resetUrl) => {
 };
 
 /**
- * Send password reset email via Resend API, SMTP (Nodemailer), or dev fallback
+ * Send via Nodemailer SMTP (with automatic port 465 SSL fallback if port 587 times out)
+ */
+const sendViaSmtp = async (smtp, { email, subject, text, html }) => {
+  const nodemailer = require("nodemailer");
+  const attempt = async (port, secure) => {
+    const transporter = nodemailer.createTransport({
+      host: smtp.host,
+      port,
+      secure,
+      requireTLS: !secure && port === 587,
+      family: 4,
+      connectionTimeout: 10000,
+      greetingTimeout: 10000,
+      socketTimeout: 15000,
+      auth: {
+        user: smtp.user,
+        pass: smtp.pass,
+      },
+    });
+    const fromHeader = smtp.from.includes("<") ? smtp.from : `"MindDesk Security" <${smtp.from}>`;
+    await transporter.sendMail({
+      from: fromHeader,
+      to: email,
+      subject,
+      text,
+      html,
+    });
+  };
+
+  try {
+    await attempt(smtp.port, smtp.secure);
+  } catch (firstErr) {
+    const isConnIssue = /ETIMEDOUT|ECONNREFUSED|ESOCKET|EHOSTUNREACH|timeout/i.test(firstErr.message || "");
+    if (isConnIssue && smtp.port === 587 && !smtp.secure) {
+      await attempt(465, true);
+    } else {
+      throw firstErr;
+    }
+  }
+};
+
+/**
+ * Send password reset email (prioritizes SMTP from EMAIL_USER e.g. minddesk43@gmail.com, then Brevo, then Resend)
  */
 const sendPasswordResetEmail = async ({ email, rawToken, req }) => {
   const frontendUrl = resolveFrontendUrl(req);
@@ -151,7 +210,51 @@ const sendPasswordResetEmail = async ({ email, rawToken, req }) => {
   )}`;
   const { subject, text, html } = buildResetEmailContent(resetUrl);
 
-  // 1. Optional Resend HTTP API (works on hosts that restrict outbound SMTP ports)
+  let lastError = null;
+
+  // 1. Nodemailer SMTP (sends directly from minddesk43@gmail.com when EMAIL_USER & EMAIL_PASSWORD are set)
+  const smtp = getSmtpConfig();
+  if (smtp.host && smtp.user && smtp.hasValidPass) {
+    try {
+      await sendViaSmtp(smtp, { email, subject, text, html });
+      return { success: true, method: "smtp", resetUrl };
+    } catch (err) {
+      lastError = err.message;
+      console.error("[MindDesk Email] SMTP sending failed:", err.message);
+    }
+  }
+
+  // 2. Brevo HTTP API (optional HTTPS transport sending from EMAIL_USER e.g. minddesk43@gmail.com)
+  const brevoKey = (process.env.BREVO_API_KEY || "").trim();
+  if (brevoKey) {
+    try {
+      const senderEmail = (smtp.user || "minddesk43@gmail.com").trim();
+      const resp = await fetch("https://api.brevo.com/v3/smtp/email", {
+        method: "POST",
+        headers: {
+          "api-key": brevoKey,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          sender: { name: "MindDesk Security", email: senderEmail },
+          to: [{ email }],
+          subject,
+          htmlContent: html,
+          textContent: text,
+        }),
+      });
+      if (!resp.ok) {
+        const bodyText = await resp.text();
+        throw new Error(`Brevo API error (${resp.status}): ${bodyText}`);
+      }
+      return { success: true, method: "brevo", resetUrl };
+    } catch (err) {
+      lastError = err.message;
+      console.error("[MindDesk Email] Brevo delivery failed:", err.message);
+    }
+  }
+
+  // 3. Resend HTTP API
   const resendKey = (process.env.RESEND_API_KEY || "").trim();
   if (resendKey) {
     try {
@@ -176,47 +279,16 @@ const sendPasswordResetEmail = async ({ email, rawToken, req }) => {
       }
       return { success: true, method: "resend", resetUrl };
     } catch (err) {
+      lastError = err.message;
       console.error("[MindDesk Email] Resend delivery failed:", err.message);
-      return { success: false, method: "resend_error", error: err.message, resetUrl };
     }
   }
 
-  // 2. Nodemailer SMTP transport
-  const smtp = getSmtpConfig();
-  if (smtp.host && smtp.user && smtp.pass) {
-    try {
-      const nodemailer = require("nodemailer");
-      const transporter = nodemailer.createTransport({
-        host: smtp.host,
-        port: smtp.port,
-        secure: smtp.secure,
-        requireTLS: !smtp.secure && smtp.port === 587,
-        family: 4, // Force IPv4 to avoid IPv6 timeouts on cloud platforms like Render
-        connectionTimeout: 10000,
-        greetingTimeout: 10000,
-        socketTimeout: 15000,
-        auth: {
-          user: smtp.user,
-          pass: smtp.pass,
-        },
-      });
-
-      await transporter.sendMail({
-        from: `"MindDesk Security" <${smtp.from}>`,
-        to: email,
-        subject,
-        text,
-        html,
-      });
-
-      return { success: true, method: "smtp", resetUrl };
-    } catch (err) {
-      console.error("[MindDesk Email] SMTP sending failed:", err.message);
-      return { success: false, method: "smtp_error", error: err.message, resetUrl };
-    }
+  if (lastError) {
+    return { success: false, method: "provider_error", error: lastError, resetUrl };
   }
 
-  // 3. Development fallback when no mail provider is configured
+  // 4. Development fallback when no mail provider is configured
   console.log(`[MindDesk Auth] Password reset link for ${email}: ${resetUrl}`);
   return { success: true, method: "fallback", resetUrl };
 };
