@@ -4,7 +4,7 @@ const cors = require("cors");
 const bcrypt = require("bcryptjs");
 const path = require("path");
 const cookieParser = require("cookie-parser");
-require("dotenv").config();
+require("dotenv").config({ path: path.join(__dirname, ".env") });
 
 // Models
 const User = require("./models/User");
@@ -309,22 +309,54 @@ app.post("/api/auth/forgot-password", passwordResetLimiter, async (req, res) => 
       return res.status(400).json({ message: "Please provide a valid email address." });
     }
 
+    const isProduction = process.env.NODE_ENV === "production";
+    if (isProduction && !emailService.isEmailConfigured()) {
+      console.error("[MindDesk Auth] Forgot-password requested in production, but no email provider is configured.");
+      return res.status(503).json({
+        message: "Password reset email service is not configured yet. Please contact support or configure SMTP/Resend credentials.",
+      });
+    }
+
     const normalizedEmail = email.toLowerCase().trim();
     const user = await User.findOne({ email: normalizedEmail });
+
+    let devResetUrl = null;
+    let deliveryWarning = null;
 
     // Security requirement: Never reveal whether an email exists
     if (user) {
       const rawToken = await emailService.createPasswordResetToken(user);
-      await emailService.sendPasswordResetEmail({
+      const emailResult = await emailService.sendPasswordResetEmail({
         email: normalizedEmail,
         rawToken,
         req,
       });
+
+      if (!emailResult.success) {
+        if (isProduction) {
+          return res.status(502).json({
+            message: "Unable to deliver password reset email right now. Please try again later.",
+          });
+        }
+        devResetUrl = emailResult.resetUrl;
+        deliveryWarning = emailResult.error;
+      } else if (!isProduction && emailResult.method === "fallback") {
+        devResetUrl = emailResult.resetUrl;
+      }
     }
 
-    res.status(200).json({
+    const responsePayload = {
       message: "If an account with that email exists, password reset instructions have been sent.",
-    });
+    };
+
+    if (!isProduction && devResetUrl) {
+      responsePayload.resetUrl = devResetUrl;
+      if (deliveryWarning) {
+        responsePayload.warning = `Email provider error (${deliveryWarning}). Use the development reset link below.`;
+      }
+    }
+
+    res.status(200).json(responsePayload);
   } catch (error) {
     res.status(500).json({
       message: "Unable to process password reset request at this time.",

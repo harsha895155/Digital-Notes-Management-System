@@ -67,6 +67,16 @@ function Login() {
 
         {/* Right Panel */}
         <div className="md-auth-right">
+          <div style={{ marginBottom: "18px" }}>
+            <Link
+              to="/"
+              className="md-btn md-btn-ghost md-btn-sm"
+              style={{ padding: "6px 12px", fontWeight: 600, color: "var(--md-text-muted)" }}
+            >
+              <i className="bi bi-arrow-left" />
+              Back to Welcome
+            </Link>
+          </div>
           <div className="md-auth-right-header">
             <div className="md-auth-title">Welcome back 👋</div>
             <div className="md-auth-subtitle">Sign in to continue to your workspace</div>

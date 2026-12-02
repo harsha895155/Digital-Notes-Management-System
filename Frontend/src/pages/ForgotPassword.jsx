@@ -8,24 +8,30 @@ export default function ForgotPassword() {
   const [loading, setLoading] = useState(false);
   const [submitted, setSubmitted] = useState(false);
   const [resetLinkDemo, setResetLinkDemo] = useState(null);
+  const [warning, setWarning] = useState('');
   const [error, setError] = useState('');
 
   const handleSubmit = async (e) => {
     e.preventDefault();
-    if (!email) {
+    if (!email.trim()) {
       setError('Please enter your email address.');
       return;
     }
 
     setLoading(true);
     setError('');
+    setWarning('');
+    setResetLinkDemo(null);
 
     try {
-      const res = await api.post('/api/auth/forgot-password', { email });
+      const res = await api.post('/api/auth/forgot-password', { email: email.trim() });
       setSubmitted(true);
       // In development mode, backend returns resetUrl for quick testing
       if (res.data && res.data.resetUrl) {
         setResetLinkDemo(res.data.resetUrl);
+      }
+      if (res.data && res.data.warning) {
+        setWarning(res.data.warning);
       }
     } catch (err) {
       setError(err.response?.data?.message || 'Something went wrong. Please try again.');
@@ -64,6 +70,11 @@ export default function ForgotPassword() {
             {resetLinkDemo && (
               <div className="alert alert-warning text-start small p-3 mb-3">
                 <strong>Development Reset Link:</strong>
+                {warning && (
+                  <div className="text-danger mt-1 mb-1" style={{ fontSize: '0.78rem' }}>
+                    {warning}
+                  </div>
+                )}
                 <div className="text-truncate my-1">
                   <a href={resetLinkDemo} className="text-primary text-break small">
                     {resetLinkDemo}

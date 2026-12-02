@@ -14,6 +14,8 @@ export default function ResetPassword() {
   const [error, setError] = useState('');
   const [success, setSuccess] = useState(false);
 
+  const urlEmail = searchParams.get('email') || '';
+
   useEffect(() => {
     const urlToken = searchParams.get('token');
     if (urlToken) {
@@ -42,7 +44,9 @@ export default function ResetPassword() {
     try {
       await api.post('/api/auth/reset-password', {
         token,
-        newPassword
+        ...(urlEmail ? { email: urlEmail } : {}),
+        newPassword,
+        confirmPassword
       });
       setSuccess(true);
       setTimeout(() => {
