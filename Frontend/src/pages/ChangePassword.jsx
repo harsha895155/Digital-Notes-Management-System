@@ -41,6 +41,18 @@ function ChangePassword() {
     }
   };
 
+  const handleGoBack = () => {
+    const hasInAppHistory =
+      window.history.state &&
+      typeof window.history.state.idx === "number" &&
+      window.history.state.idx > 0;
+    if (hasInAppHistory) {
+      navigate(-1);
+    } else {
+      navigate(localStorage.getItem("token") ? "/dashboard" : "/login");
+    }
+  };
+
   return (
     <div className="md-auth-page">
       <div className="md-auth-container" style={{ maxWidth: 700 }}>
@@ -70,6 +82,17 @@ function ChangePassword() {
 
         {/* Right Panel */}
         <div className="md-auth-right">
+          <div style={{ marginBottom: "18px" }}>
+            <button
+              type="button"
+              onClick={handleGoBack}
+              className="md-btn md-btn-ghost md-btn-sm"
+              style={{ padding: "6px 12px", fontWeight: 600, color: "var(--md-text-muted)" }}
+            >
+              <i className="bi bi-arrow-left" />
+              Back
+            </button>
+          </div>
           <div className="md-auth-right-header">
             <div className="md-auth-title">Reset Password 🔒</div>
             <div className="md-auth-subtitle">Enter your email and create a new password</div>
