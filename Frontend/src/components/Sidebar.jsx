@@ -55,36 +55,6 @@ export default function Sidebar({ user, onLogout, isOpen, onClose }) {
               <i className="bi bi-x-lg" />
             </button>
           </div>
-
-          {/* User chip - clickable to profile */}
-          {user && (
-            <div
-              className={`md-sidebar-user${isActive("/profile") ? " active-user" : ""}`}
-              onClick={() => handleNav("/profile")}
-              title="View & Edit Profile"
-              style={{ cursor: "pointer" }}
-            >
-              {user.profileImage ? (
-                <img
-                  src={user.profileImage}
-                  alt={user.fullName || "User"}
-                  className="md-avatar-img"
-                />
-              ) : (
-                <div className="md-avatar">{initials}</div>
-              )}
-              <div style={{ minWidth: 0, flex: 1 }}>
-                <div className="md-sidebar-user-name">
-                  {user.fullName || user.email}
-                </div>
-                <div className="md-sidebar-user-status">
-                  <span className="md-status-dot" />
-                  {user.status ? user.status.charAt(0).toUpperCase() + user.status.slice(1) : "Active"}
-                </div>
-              </div>
-              <i className="bi bi-chevron-right" style={{ fontSize: "0.75rem", opacity: 0.5, color: "#fff" }} />
-            </div>
-          )}
         </div>
 
         {/* Navigation */}
@@ -120,6 +90,36 @@ export default function Sidebar({ user, onLogout, isOpen, onClose }) {
 
         {/* Bottom */}
         <div className="md-sidebar-bottom">
+          {/* User chip - clickable to profile */}
+          {user && (
+            <div
+              className={`md-sidebar-user${isActive("/profile") ? " active-user" : ""}`}
+              onClick={() => handleNav("/profile")}
+              title="View & Edit Profile"
+              style={{ cursor: "pointer", marginBottom: "10px" }}
+            >
+              {user.profileImage ? (
+                <img
+                  src={user.profileImage}
+                  alt={user.fullName || "User"}
+                  className="md-avatar-img"
+                />
+              ) : (
+                <div className="md-avatar">{initials}</div>
+              )}
+              <div style={{ minWidth: 0, flex: 1 }}>
+                <div className="md-sidebar-user-name">
+                  {user.fullName || user.email}
+                </div>
+                <div className="md-sidebar-user-status">
+                  <span className="md-status-dot" />
+                  {user.status ? user.status.charAt(0).toUpperCase() + user.status.slice(1) : "Active"}
+                </div>
+              </div>
+              <i className="bi bi-chevron-right" style={{ fontSize: "0.75rem", opacity: 0.5, color: "#fff" }} />
+            </div>
+          )}
+
           <button className="md-logout-btn" onClick={onLogout}>
             <i className="bi bi-box-arrow-left" />
             Sign Out
