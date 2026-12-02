@@ -32,7 +32,7 @@ const getSmtpConfig = () => {
 
   const rawFrom = (process.env.EMAIL_FROM || "").trim();
   const isResendSandboxFrom = rawFrom.toLowerCase().includes("onboarding@resend.dev");
-  const from = (!rawFrom || isResendSandboxFrom) ? user : rawFrom;
+  const from = !rawFrom || isResendSandboxFrom ? user : rawFrom;
 
   const hasValidPass = Boolean(pass) && !PLACEHOLDER_PASSWORDS.has(pass);
 
@@ -43,11 +43,11 @@ const getSmtpConfig = () => {
  * Check whether at least one real email delivery provider is configured
  */
 const isEmailConfigured = () => {
-  const smtp = getSmtpConfig();
-  if (smtp.host && smtp.user && smtp.hasValidPass) {
+  if ((process.env.GMAIL_WEBHOOK_URL || "").trim()) {
     return true;
   }
-  if ((process.env.BREVO_API_KEY || "").trim()) {
+  const smtp = getSmtpConfig();
+  if (smtp.host && smtp.user && smtp.hasValidPass) {
     return true;
   }
   if ((process.env.RESEND_API_KEY || "").trim()) {
@@ -159,6 +159,50 @@ const buildResetEmailContent = (resetUrl) => {
 };
 
 /**
+ * Send via Google Apps Script HTTPS Web App (runs natively under minddesk43@gmail.com over port 443)
+ */
+const sendViaGmailWebhook = async (webhookUrl, { email, subject, text, html }) => {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 15000);
+  try {
+    const resp = await fetch(webhookUrl, {
+      method: "POST",
+      redirect: "follow",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        secret: (process.env.GMAIL_WEBHOOK_SECRET || "").trim(),
+        to: email,
+        subject,
+        html,
+        text,
+      }),
+      signal: controller.signal,
+    });
+    const bodyText = await resp.text();
+    if (!resp.ok) {
+      throw new Error(`Gmail webhook HTTP ${resp.status}: ${bodyText}`);
+    }
+    try {
+      const parsed = JSON.parse(bodyText);
+      if (parsed && parsed.ok === false) {
+        throw new Error(parsed.error || "Gmail webhook rejected request");
+      }
+    } catch (parseErr) {
+      if (parseErr instanceof SyntaxError) {
+        // Non-JSON 2xx response from Apps Script; treat as error if it looks like an HTML error page
+        if (/<title>Error<\/title>|Exception:/i.test(bodyText)) {
+          throw new Error("Gmail Apps Script returned an error page");
+        }
+      } else {
+        throw parseErr;
+      }
+    }
+  } finally {
+    clearTimeout(timer);
+  }
+};
+
+/**
  * Send via Nodemailer SMTP (with automatic port 465 SSL fallback if port 587 times out)
  */
 const sendViaSmtp = async (smtp, { email, subject, text, html }) => {
@@ -201,7 +245,10 @@ const sendViaSmtp = async (smtp, { email, subject, text, html }) => {
 };
 
 /**
- * Send password reset email (prioritizes SMTP from EMAIL_USER e.g. minddesk43@gmail.com, then Brevo, then Resend)
+ * Send password reset email:
+ * 1. Google Apps Script Gmail Web App (HTTPS port 443, sends natively from minddesk43@gmail.com)
+ * 2. Nodemailer SMTP (for local / non-SMTP-blocked hosts)
+ * 3. Resend HTTP API (optional)
  */
 const sendPasswordResetEmail = async ({ email, rawToken, req }) => {
   const frontendUrl = resolveFrontendUrl(req);
@@ -212,7 +259,19 @@ const sendPasswordResetEmail = async ({ email, rawToken, req }) => {
 
   let lastError = null;
 
-  // 1. Nodemailer SMTP (sends directly from minddesk43@gmail.com when EMAIL_USER & EMAIL_PASSWORD are set)
+  // 1. Google Apps Script Gmail Webhook (works on Render free tier without SMTP ports)
+  const gmailWebhookUrl = (process.env.GMAIL_WEBHOOK_URL || "").trim();
+  if (gmailWebhookUrl) {
+    try {
+      await sendViaGmailWebhook(gmailWebhookUrl, { email, subject, text, html });
+      return { success: true, method: "gmail_webhook", resetUrl };
+    } catch (err) {
+      lastError = err.message;
+      console.error("[MindDesk Email] Gmail webhook failed:", err.message);
+    }
+  }
+
+  // 2. Nodemailer SMTP
   const smtp = getSmtpConfig();
   if (smtp.host && smtp.user && smtp.hasValidPass) {
     try {
@@ -221,36 +280,6 @@ const sendPasswordResetEmail = async ({ email, rawToken, req }) => {
     } catch (err) {
       lastError = err.message;
       console.error("[MindDesk Email] SMTP sending failed:", err.message);
-    }
-  }
-
-  // 2. Brevo HTTP API (optional HTTPS transport sending from EMAIL_USER e.g. minddesk43@gmail.com)
-  const brevoKey = (process.env.BREVO_API_KEY || "").trim();
-  if (brevoKey) {
-    try {
-      const senderEmail = (smtp.user || "minddesk43@gmail.com").trim();
-      const resp = await fetch("https://api.brevo.com/v3/smtp/email", {
-        method: "POST",
-        headers: {
-          "api-key": brevoKey,
-          "Content-Type": "application/json",
-        },
-        body: JSON.stringify({
-          sender: { name: "MindDesk Security", email: senderEmail },
-          to: [{ email }],
-          subject,
-          htmlContent: html,
-          textContent: text,
-        }),
-      });
-      if (!resp.ok) {
-        const bodyText = await resp.text();
-        throw new Error(`Brevo API error (${resp.status}): ${bodyText}`);
-      }
-      return { success: true, method: "brevo", resetUrl };
-    } catch (err) {
-      lastError = err.message;
-      console.error("[MindDesk Email] Brevo delivery failed:", err.message);
     }
   }
 
