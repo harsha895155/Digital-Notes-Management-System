@@ -822,9 +822,23 @@ const handleShareNote = async (req, res) => {
       referenceType: "note",
     });
 
+    // Best-effort email notification to collaborator (non-blocking)
+    emailService
+      .sendNoteSharedInviteEmail({
+        toEmail: normalizedTarget,
+        sharedByEmail: req.user.email,
+        noteTitle: note.title,
+        permission,
+        req,
+      })
+      .catch((mailErr) => {
+        console.warn("[MindDesk Share] Collaborator email invite skipped/failed:", mailErr.message);
+      });
+
     res.status(200).json({
       message: `Note successfully shared with ${normalizedTarget}.`,
       shares: note.shares,
+      note,
     });
   } catch (error) {
     res.status(500).json({ message: "Failed to share note", error: error.message });
@@ -833,6 +847,61 @@ const handleShareNote = async (req, res) => {
 
 app.post("/api/notes/:id/share", authMiddleware, validateIdParam("id"), handleShareNote);
 app.post("/api/shares/:id", authMiddleware, validateIdParam("id"), handleShareNote);
+
+// POST /api/notes/:id/email and POST /api/shares/:id/email (Send note content directly via email)
+const handleEmailShareNote = async (req, res) => {
+  try {
+    const rawTarget = req.body.email || req.body.targetEmail;
+    if (!rawTarget || !isValidEmail(rawTarget)) {
+      return res.status(400).json({ message: "Please provide a valid recipient email address." });
+    }
+
+    const normalizedTarget = rawTarget.toLowerCase().trim();
+    const note = await Note.findById(req.params.id);
+    if (!note) return res.status(404).json({ message: "Note not found" });
+
+    const isOwner = note.userEmail === req.user.email;
+    const isCollaborator = (note.shares || []).some((s) => s.userEmail === req.user.email);
+    if (!isOwner && !isCollaborator) {
+      return res.status(403).json({ message: "Forbidden: You do not have permission to share this note." });
+    }
+
+    const result = await emailService.sendNoteContentByEmail({
+      toEmail: normalizedTarget,
+      senderEmail: req.user.email,
+      note,
+      req,
+    });
+
+    if (!result.success) {
+      const statusCode = result.method === "not_configured" ? 503 : 502;
+      return res.status(statusCode).json({
+        message:
+          result.method === "not_configured"
+            ? "Email sending is not configured on the server yet. Use Open Mail App instead."
+            : `Failed to send email (${result.error || "mail service error"}).`,
+      });
+    }
+
+    note.activity.push({
+      action: `Sent note via email to ${normalizedTarget}`,
+      userEmail: req.user.email,
+      timestamp: new Date(),
+    });
+    await note.save();
+
+    res.status(200).json({
+      message: `Note sent to ${normalizedTarget} via email!`,
+      method: result.method,
+      note,
+    });
+  } catch (error) {
+    res.status(500).json({ message: "Failed to email note", error: error.message });
+  }
+};
+
+app.post("/api/notes/:id/email", authMiddleware, validateIdParam("id"), handleEmailShareNote);
+app.post("/api/shares/:id/email", authMiddleware, validateIdParam("id"), handleEmailShareNote);
 
 // DELETE /api/notes/:id/share/:email and DELETE /api/shares/:id/:email
 const handleRevokeShare = async (req, res) => {
@@ -860,7 +929,7 @@ const handleRevokeShare = async (req, res) => {
     });
 
     await note.save();
-    res.status(200).json({ message: "Share revoked successfully", shares: note.shares });
+    res.status(200).json({ message: "Share revoked successfully", shares: note.shares, note });
   } catch (error) {
     res.status(500).json({ message: "Failed to revoke share", error: error.message });
   }

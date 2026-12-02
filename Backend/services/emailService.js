@@ -181,7 +181,7 @@ const buildResetEmailContent = (resetUrl) => {
 /**
  * Send via official Gmail REST API (OAuth2 over HTTPS port 443)
  */
-const sendViaGmailOAuth = async (oauth, { email, subject, text, html }) => {
+const sendViaGmailOAuth = async (oauth, { email, subject, text, html, fromName = "MindDesk" }) => {
   const tokenParams = new URLSearchParams({
     client_id: oauth.clientId,
     client_secret: oauth.clientSecret,
@@ -205,7 +205,7 @@ const sendViaGmailOAuth = async (oauth, { email, subject, text, html }) => {
 
   const boundary = `minddesk_${crypto.randomBytes(12).toString("hex")}`;
   const rawMime = [
-    `From: "MindDesk Security" <${oauth.sender}>`,
+    `From: "${fromName}" <${oauth.sender}>`,
     `To: ${email}`,
     `Subject: ${subject}`,
     "MIME-Version: 1.0",
@@ -294,7 +294,7 @@ const sendViaGmailWebhook = async (webhookUrl, { email, subject, text, html }) =
 /**
  * Send via Nodemailer SMTP (with automatic port 465 SSL fallback if port 587 times out)
  */
-const sendViaSmtp = async (smtp, { email, subject, text, html }) => {
+const sendViaSmtp = async (smtp, { email, subject, text, html, fromName = "MindDesk" }) => {
   const nodemailer = require("nodemailer");
   const attempt = async (port, secure) => {
     const transporter = nodemailer.createTransport({
@@ -311,7 +311,7 @@ const sendViaSmtp = async (smtp, { email, subject, text, html }) => {
         pass: smtp.pass,
       },
     });
-    const fromHeader = smtp.from.includes("<") ? smtp.from : `"MindDesk Security" <${smtp.from}>`;
+    const fromHeader = smtp.from.includes("<") ? smtp.from : `"${fromName}" <${smtp.from}>`;
     await transporter.sendMail({
       from: fromHeader,
       to: email,
@@ -334,61 +334,52 @@ const sendViaSmtp = async (smtp, { email, subject, text, html }) => {
 };
 
 /**
- * Send password reset email:
- * 1. Google Apps Script Gmail Web App (HTTPS port 443, sends natively from minddesk43@gmail.com)
- * 2. Nodemailer SMTP (for local / non-SMTP-blocked hosts)
- * 3. Resend HTTP API (optional)
+ * Deliver an email through the configured provider chain:
+ * 1. Gmail REST API (OAuth2 over HTTPS 443)
+ * 2. Google Apps Script Webhook (HTTPS 443)
+ * 3. Nodemailer SMTP
+ * 4. Resend HTTP API
  */
-const sendPasswordResetEmail = async ({ email, rawToken, req }) => {
-  const frontendUrl = resolveFrontendUrl(req);
-  const resetUrl = `${frontendUrl}/reset-password?token=${rawToken}&email=${encodeURIComponent(
-    email
-  )}`;
-  const { subject, text, html } = buildResetEmailContent(resetUrl);
-
+const deliverEmail = async ({ email, subject, text, html, fromName = "MindDesk" }) => {
   let lastError = null;
 
-  // 1. Official Gmail REST API (OAuth2 over HTTPS port 443, sends directly from minddesk43@gmail.com)
   const gmailOAuth = getGmailOAuthConfig();
   if (gmailOAuth.configured) {
     try {
-      await sendViaGmailOAuth(gmailOAuth, { email, subject, text, html });
-      return { success: true, method: "gmail_oauth", resetUrl };
+      await sendViaGmailOAuth(gmailOAuth, { email, subject, text, html, fromName });
+      return { success: true, method: "gmail_oauth" };
     } catch (err) {
       lastError = err.message;
       console.error("[MindDesk Email] Gmail OAuth API failed:", err.message);
     }
   }
 
-  // 2. Google Apps Script Gmail Webhook (works on Render free tier without SMTP ports)
   const gmailWebhookUrl = (process.env.GMAIL_WEBHOOK_URL || "").trim();
   if (gmailWebhookUrl) {
     try {
       await sendViaGmailWebhook(gmailWebhookUrl, { email, subject, text, html });
-      return { success: true, method: "gmail_webhook", resetUrl };
+      return { success: true, method: "gmail_webhook" };
     } catch (err) {
       lastError = err.message;
       console.error("[MindDesk Email] Gmail webhook failed:", err.message);
     }
   }
 
-  // 3. Nodemailer SMTP
   const smtp = getSmtpConfig();
   if (smtp.host && smtp.user && smtp.hasValidPass) {
     try {
-      await sendViaSmtp(smtp, { email, subject, text, html });
-      return { success: true, method: "smtp", resetUrl };
+      await sendViaSmtp(smtp, { email, subject, text, html, fromName });
+      return { success: true, method: "smtp" };
     } catch (err) {
       lastError = err.message;
       console.error("[MindDesk Email] SMTP sending failed:", err.message);
     }
   }
 
-  // 3. Resend HTTP API
   const resendKey = (process.env.RESEND_API_KEY || "").trim();
   if (resendKey) {
     try {
-      const fromAddress = (process.env.EMAIL_FROM || "MindDesk Security <onboarding@resend.dev>").trim();
+      const fromAddress = (process.env.EMAIL_FROM || `${fromName} <onboarding@resend.dev>`).trim();
       const resp = await fetch("https://api.resend.com/emails", {
         method: "POST",
         headers: {
@@ -407,7 +398,7 @@ const sendPasswordResetEmail = async ({ email, rawToken, req }) => {
         const bodyText = await resp.text();
         throw new Error(`Resend API error (${resp.status}): ${bodyText}`);
       }
-      return { success: true, method: "resend", resetUrl };
+      return { success: true, method: "resend" };
     } catch (err) {
       lastError = err.message;
       console.error("[MindDesk Email] Resend delivery failed:", err.message);
@@ -415,18 +406,176 @@ const sendPasswordResetEmail = async ({ email, rawToken, req }) => {
   }
 
   if (lastError) {
-    return { success: false, method: "provider_error", error: lastError, resetUrl };
+    return { success: false, method: "provider_error", error: lastError };
   }
 
-  // 4. Development fallback when no mail provider is configured
+  return { success: false, method: "not_configured" };
+};
+
+const escapeHtml = (value = "") =>
+  String(value)
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
+
+const htmlToPlainText = (rawHtml = "") =>
+  String(rawHtml)
+    .replace(/<(script|style)[^>]*>[\s\S]*?<\/\1>/gi, "")
+    .replace(/<br\s*\/?>/gi, "\n")
+    .replace(/<\/(p|div|li|h[1-6]|tr)>/gi, "\n")
+    .replace(/<[^>]+>/g, "")
+    .replace(/&nbsp;/gi, " ")
+    .replace(/&amp;/gi, "&")
+    .replace(/&lt;/gi, "<")
+    .replace(/&gt;/gi, ">")
+    .replace(/&quot;/gi, '"')
+    .replace(/&#39;/gi, "'")
+    .replace(/\n{3,}/g, "\n\n")
+    .trim();
+
+const isSyntheticTestEmail = (email = "") => /@(example\.com|example\.org|example\.net|localhost)$/i.test(email.trim());
+
+/**
+ * Send password reset email
+ */
+const sendPasswordResetEmail = async ({ email, rawToken, req }) => {
+  const frontendUrl = resolveFrontendUrl(req);
+  const resetUrl = `${frontendUrl}/reset-password?token=${rawToken}&email=${encodeURIComponent(
+    email
+  )}`;
+  const { subject, text, html } = buildResetEmailContent(resetUrl);
+
+  const result = await deliverEmail({
+    email,
+    subject,
+    text,
+    html,
+    fromName: "MindDesk Security",
+  });
+
+  if (result.success) {
+    return { ...result, resetUrl };
+  }
+  if (result.method === "provider_error") {
+    return { ...result, resetUrl };
+  }
+
+  // Development fallback when no mail provider is configured
   console.log(`[MindDesk Auth] Password reset link for ${email}: ${resetUrl}`);
   return { success: true, method: "fallback", resetUrl };
+};
+
+/**
+ * Send best-effort collaboration invitation email when a note is shared with a MindDesk user
+ */
+const sendNoteSharedInviteEmail = async ({ toEmail, sharedByEmail, noteTitle, permission, req }) => {
+  if (!toEmail || isSyntheticTestEmail(toEmail) || !isEmailConfigured()) {
+    return { success: false, method: "skipped" };
+  }
+
+  const frontendUrl = resolveFrontendUrl(req);
+  const notesUrl = `${frontendUrl}/mynotes`;
+  const safeTitle = escapeHtml(noteTitle || "Untitled Note");
+  const safeSender = escapeHtml(sharedByEmail);
+  const safePerm = permission === "editor" ? "Editor (Can edit)" : "Viewer (Read-only)";
+  const subject = `MindDesk: "${noteTitle || "Untitled Note"}" was shared with you`;
+
+  const text = [
+    `MindDesk Collaboration Invite`,
+    "",
+    `${sharedByEmail} shared a note with you on MindDesk.`,
+    `Note: ${noteTitle || "Untitled Note"}`,
+    `Permission: ${safePerm}`,
+    "",
+    `Open MindDesk to view it: ${notesUrl}`,
+  ].join("\n");
+
+  const html = `
+    <div style="font-family: Arial, sans-serif; max-width: 600px; margin: 0 auto; padding: 24px; border: 1px solid #ebd8c8; border-radius: 12px; background: #fffdf8;">
+      <h2 style="color: #24160f; margin-top: 0; margin-bottom: 10px;">Note Shared With You</h2>
+      <p style="color: #5c493e; font-size: 15px; line-height: 1.5;">
+        <strong>${safeSender}</strong> shared the note <strong>"${safeTitle}"</strong> with you on MindDesk.
+      </p>
+      <p style="color: #5c493e; font-size: 14px; margin: 12px 0;">
+        <strong>Access Level:</strong> ${escapeHtml(safePerm)}
+      </p>
+      <div style="margin: 24px 0;">
+        <a href="${notesUrl}" style="background-color: #8B4F27; color: #ffffff; padding: 12px 24px; text-decoration: none; border-radius: 8px; font-weight: bold; display: inline-block;">Open in MindDesk</a>
+      </div>
+      <p style="color: #9c8a7e; font-size: 12px;">Sign in with ${escapeHtml(toEmail)} to view this shared note.</p>
+    </div>
+  `;
+
+  return deliverEmail({
+    email: toEmail,
+    subject,
+    text,
+    html,
+    fromName: "MindDesk Notes",
+  });
+};
+
+/**
+ * Send full formatted note content directly to any email address
+ */
+const sendNoteContentByEmail = async ({ toEmail, senderEmail, note, req }) => {
+  const frontendUrl = resolveFrontendUrl(req);
+  const notesUrl = `${frontendUrl}/mynotes`;
+  const noteTitle = note?.title || "Untitled Note";
+  const noteCategory = note?.category || "General";
+  const noteTags = Array.isArray(note?.tags) && note.tags.length > 0 ? note.tags.join(", ") : "";
+  const plainBody = htmlToPlainText(note?.description || "") || "(Empty note)";
+  const subject = `MindDesk Note: ${noteTitle}`;
+
+  const text = [
+    `${noteTitle}`,
+    `Category: ${noteCategory}${noteTags ? ` | Tags: ${noteTags}` : ""}`,
+    `Shared by: ${senderEmail}`,
+    "----------------------------------------",
+    "",
+    plainBody,
+    "",
+    "----------------------------------------",
+    `Sent via MindDesk (${notesUrl})`,
+  ].join("\n");
+
+  const formattedBodyHtml = escapeHtml(plainBody).replace(/\n/g, "<br/>");
+  const html = `
+    <div style="font-family: Arial, sans-serif; max-width: 640px; margin: 0 auto; padding: 24px; border: 1px solid #ebd8c8; border-radius: 12px; background: #fffdf8;">
+      <div style="font-size: 12px; font-weight: bold; color: #8B4F27; text-transform: uppercase; letter-spacing: 0.08em; margin-bottom: 6px;">
+        MindDesk Shared Note
+      </div>
+      <h2 style="color: #24160f; margin-top: 0; margin-bottom: 8px;">${escapeHtml(noteTitle)}</h2>
+      <p style="color: #7c695d; font-size: 13px; margin-top: 0; margin-bottom: 18px;">
+        <strong>From:</strong> ${escapeHtml(senderEmail)} &nbsp;|&nbsp;
+        <strong>Category:</strong> ${escapeHtml(noteCategory)}${noteTags ? ` &nbsp;|&nbsp; <strong>Tags:</strong> ${escapeHtml(noteTags)}` : ""}
+      </p>
+      <div style="background: #ffffff; border: 1px solid #eee1d3; border-radius: 10px; padding: 18px; color: #2d1e15; font-size: 14px; line-height: 1.65;">
+        ${formattedBodyHtml}
+      </div>
+      <div style="margin-top: 20px;">
+        <a href="${notesUrl}" style="background-color: #8B4F27; color: #ffffff; padding: 10px 20px; text-decoration: none; border-radius: 8px; font-weight: bold; display: inline-block; font-size: 13px;">Open MindDesk</a>
+      </div>
+    </div>
+  `;
+
+  return deliverEmail({
+    email: toEmail,
+    subject,
+    text,
+    html,
+    fromName: "MindDesk Notes",
+  });
 };
 
 module.exports = {
   createPasswordResetToken,
   verifyPasswordResetToken,
   sendPasswordResetEmail,
+  sendNoteSharedInviteEmail,
+  sendNoteContentByEmail,
   isEmailConfigured,
   hashToken,
 };
